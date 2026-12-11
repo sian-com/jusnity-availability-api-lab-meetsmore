@@ -10,18 +10,36 @@ BASE_URL="http://127.0.0.1:${PORT}"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
+echo "=== [0] Waiting for vulnerable-main readiness (${BASE_URL}/ready) ==="
 ready_ok=0
 for _ in $(seq 1 40); do
   resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
-  if echo "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-availability-lab" else 1)' 2>/dev/null; then
-    ready_ok=1
-    break
+  if [[ -n "$resp" ]]; then
+    rc=0
+    echo "$resp" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+if d.get("service") != "jusnity-availability-lab":
+    sys.exit(2)
+if d.get("variant") != "vulnerable-main":
+    v = d.get("variant")
+    print(f"ERROR: expected variant=vulnerable-main, got {v!r}", file=sys.stderr)
+    sys.exit(3)
+' || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      ready_ok=1
+      break
+    elif [[ "$rc" -eq 3 ]]; then
+      exit 1
+    fi
   fi
   sleep 1
 done
 if [[ "$ready_ok" -ne 1 ]]; then
-  echo "ERROR: jusnity-availability-lab did not become ready on ${BASE_URL} (another service on this port?)" >&2
+  echo "ERROR: jusnity-availability-lab (vulnerable-main) did not become ready on ${BASE_URL} (another service on this port?)" >&2
   exit 1
 fi
 
