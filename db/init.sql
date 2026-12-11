@@ -1,8 +1,8 @@
 -- 教材用の架空データだけを入れる（実在の人物・事業者・依頼とは関係ありません）
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
--- 問題：アプリの接続ロールにスーパーユーザー権限まで与えている
-CREATE ROLE lab_app LOGIN SUPERUSER PASSWORD 'lab_app_demo_pass';
+-- アプリの接続ロールはスーパーユーザーにしない（最小権限は末尾でGRANTする）
+CREATE ROLE lab_app LOGIN PASSWORD 'lab_app_demo_pass';
 
 CREATE TABLE lab_users (
     user_id       INTEGER PRIMARY KEY,
@@ -115,6 +115,16 @@ INSERT INTO schedule_events
     (7010, 507, '2026-11-22 14:00', '2026-11-22 15:00', 'portal', 'REQ-70008', 'CM-30008', '東京都サンプル区8-9-10', '090-0000-0008', NULL, NULL),
     (7011, 508, '2026-11-22 15:00', '2026-11-22 16:00', 'portal', 'REQ-70009', 'CM-30009', '東京都サンプル区9-10-11', '090-0000-0009', 'https://meet.example.invalid/lab-7011', NULL);
 
--- 権限：アプリの接続ロールに全表の全権限を与えている（監査記録の削除・改ざんもできる）
-GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO lab_app;
-GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO lab_app;
+-- 最小権限：必要な表に必要な操作だけを与える。
+-- 監査・検知・試行の各表は追記専用（INSERT と、件数確認のための SELECT のみ）で、
+-- UPDATE/DELETE を与えないため、アプリ側から記録を消す・書き換えることはできない。
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+
+GRANT SELECT ON lab_users, pros, schedule_events TO lab_app;
+GRANT SELECT, INSERT ON lab_sessions TO lab_app;
+GRANT SELECT, INSERT ON login_attempts, access_audit_logs, security_alerts TO lab_app;
+
+GRANT USAGE, SELECT ON SEQUENCE
+    login_attempts_attempt_id_seq,
+    access_audit_logs_log_id_seq,
+    security_alerts_alert_id_seq TO lab_app;

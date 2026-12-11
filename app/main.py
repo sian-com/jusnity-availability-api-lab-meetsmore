@@ -1,6 +1,11 @@
-"""教材用の予約・空き状況ポータル（脆弱性のある構成：vulnerable-main）。
+"""教材用の予約・空き状況ポータル（多層修正済み：hardened-solution）。
 
 架空データだけを扱う学習用アプリ。実在するサービスの実装を再現したものではない。
+修正の観点：
+  L1 認証      … 列挙を防ぐ均一応答・連続失敗の記録と一時拒否・検知アラート
+  L2 応答データ … 空き状況は「埋まっている時間帯」だけを返す
+  L3 認可/権限 … 予定詳細は事業者本人だけ／DB最小権限／非root実行
+  L4 記録      … 取得（許可・拒否）を個人情報本文やトークン抜きで監査記録
 """
 import os
 import secrets
@@ -12,13 +17,26 @@ from psycopg.rows import dict_row
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE = "jusnity-availability-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 
-app = FastAPI(title="Lab Scheduling Portal (vulnerable-main)")
+# 同一アカウントへの直近の連続失敗がこの回数に達したら一時的に拒否する
+FAIL_LIMIT = 5
+FAIL_WINDOW_MIN = 15
+
+app = FastAPI(title="Lab Scheduling Portal (hardened-solution)", docs_url=None, redoc_url=None, openapi_url=None)
 
 
 def db() -> psycopg.Connection:
     return psycopg.connect(DATABASE_URL, row_factory=dict_row, autocommit=True)
+
+
+def client_ip(request: Request) -> str:
+    # ゲートウェイが接続元で上書きした X-Real-IP だけを使う（クライアント指定の値は信用しない）
+    return (request.headers.get("x-real-ip") or (request.client.host if request.client else "") or "unknown")[:64]
+
+
+def no_store(payload, status: int = 200) -> JSONResponse:
+    return JSONResponse(status_code=status, content=payload, headers={"Cache-Control": "no-store"})
 
 
 def current_user(conn: psycopg.Connection, authorization: str | None):
@@ -33,6 +51,14 @@ def current_user(conn: psycopg.Connection, authorization: str | None):
     ).fetchone()
 
 
+def write_audit(conn, actor, kind, target, decision, count, ip):
+    conn.execute(
+        "INSERT INTO access_audit_logs (actor_user_id, endpoint_kind, target_ref, decision, returned_count, source_ip)"
+        " VALUES (%s, %s, %s, %s, %s, %s)",
+        (actor, kind, target, decision, count, ip),
+    )
+
+
 @app.get("/ready")
 def ready():
     with db() as conn:
@@ -42,66 +68,109 @@ def ready():
 
 @app.post("/api/login")
 async def login(request: Request):
+    ip = client_ip(request)
     try:
         body = await request.json()
     except Exception:
-        return JSONResponse(status_code=400, content={"detail": "invalid_request"})
+        return no_store({"detail": "invalid_request"}, 400)
     email = body.get("email") if isinstance(body, dict) else None
     password = body.get("password") if isinstance(body, dict) else None
     if not isinstance(email, str) or not isinstance(password, str):
-        return JSONResponse(status_code=400, content={"detail": "invalid_request"})
+        return no_store({"detail": "invalid_request"}, 400)
+    email_norm = email.strip().lower()
 
     with db() as conn:
+        # 直近の連続失敗がしきい値に達していれば、正誤を判定せず一時的に拒否する
+        recent_fails = conn.execute(
+            "SELECT count(*) AS n FROM login_attempts"
+            " WHERE email_norm = %s AND succeeded = FALSE AND created_at > now() - make_interval(mins => %s)",
+            (email_norm, FAIL_WINDOW_MIN),
+        ).fetchone()["n"]
+        if recent_fails >= FAIL_LIMIT:
+            conn.execute(
+                "INSERT INTO login_attempts (email_norm, source_ip, succeeded, outcome) VALUES (%s, %s, FALSE, %s)",
+                (email_norm, ip, "throttled"),
+            )
+            conn.execute(
+                "INSERT INTO security_alerts (actor_user_id, alert_kind, detail, source_ip) VALUES (NULL, %s, %s, %s)",
+                ("login_throttled", f"repeated failed logins reached limit for account hash", ip),
+            )
+            return no_store({"detail": "too_many_attempts"}, 429)
+
         user = conn.execute(
-            "SELECT user_id, role, password_hash FROM lab_users WHERE email = %s", (email.strip().lower(),)
+            "SELECT user_id, role, password_hash FROM lab_users WHERE email = %s", (email_norm,)
         ).fetchone()
-        # 問題：登録の有無で応答を変えている（他所で入手した ID の有効性を確かめられる）
-        if user is None:
-            return JSONResponse(status_code=401, content={"detail": "unknown_email"})
-        ok = conn.execute(
-            "SELECT crypt(%s, %s) = %s AS ok", (password, user["password_hash"], user["password_hash"])
-        ).fetchone()["ok"]
-        # 問題：失敗の回数を数えず、同じ送信元・同じアカウントへの試行をいくらでも受け付ける
+        ok = False
+        if user is not None:
+            ok = conn.execute(
+                "SELECT crypt(%s, %s) = %s AS ok", (password, user["password_hash"], user["password_hash"])
+            ).fetchone()["ok"]
+
+        conn.execute(
+            "INSERT INTO login_attempts (email_norm, source_ip, succeeded, outcome) VALUES (%s, %s, %s, %s)",
+            (email_norm, ip, bool(ok), "ok" if ok else "bad_credentials"),
+        )
         if not ok:
-            return JSONResponse(status_code=401, content={"detail": "wrong_password"})
+            # 列挙を防ぐため、登録の有無とパスワード誤りを同じ応答に統一する
+            if recent_fails + 1 >= FAIL_LIMIT:
+                conn.execute(
+                    "INSERT INTO security_alerts (actor_user_id, alert_kind, detail, source_ip) VALUES (NULL, %s, %s, %s)",
+                    ("login_bruteforce", "consecutive failed logins reached limit for one account", ip),
+                )
+            return no_store({"detail": "invalid_credentials"}, 401)
+
         token = secrets.token_urlsafe(24)
         conn.execute("INSERT INTO lab_sessions (token, user_id) VALUES (%s, %s)", (token, user["user_id"]))
-    return {"token": token, "user_id": user["user_id"], "role": user["role"]}
+    return no_store({"token": token, "user_id": user["user_id"], "role": user["role"]})
 
 
 @app.get("/api/pros")
 def list_pros(authorization: str | None = Header(default=None)):
     with db() as conn:
         if current_user(conn, authorization) is None:
-            return JSONResponse(status_code=401, content={"detail": "authentication_required"})
+            return no_store({"detail": "authentication_required"}, 401)
         rows = conn.execute("SELECT pro_id, business_name, category FROM pros ORDER BY pro_id").fetchall()
-    return {"pros": rows}
+    return no_store({"pros": rows})
 
 
 @app.get("/api/pros/{pro_id}/availability")
-def availability(pro_id: int, authorization: str | None = Header(default=None)):
-    """依頼者が事業者の空き状況（予定の入っている時間帯）を確かめるための機能。"""
-    with db() as conn:
-        if current_user(conn, authorization) is None:
-            return JSONResponse(status_code=401, content={"detail": "authentication_required"})
-        # 問題：画面は「埋まっている時間帯」しか描画しないが、API は予定の行を全列そのまま返している
-        #       （顧客の住所・電話番号・依頼番号・会員番号・会議URL・外部カレンダーの件名）
-        # 問題：誰がどの事業者の空き状況を何件取ったかを記録せず、大量の取得を止める仕組みも無い
-        rows = conn.execute(
-            "SELECT * FROM schedule_events WHERE pro_id = %s ORDER BY starts_at", (pro_id,)
-        ).fetchall()
-    return {"pro_id": pro_id, "events": rows}
-
-
-@app.get("/api/pros/{pro_id}/schedule")
-def schedule(pro_id: int, authorization: str | None = Header(default=None)):
-    """事業者本人が自分の予定の詳細を確かめるための機能。"""
+def availability(pro_id: int, request: Request, authorization: str | None = Header(default=None)):
+    """依頼者が事業者の空き状況を確かめる。埋まっている時間帯だけを返す。"""
+    ip = client_ip(request)
     with db() as conn:
         user = current_user(conn, authorization)
         if user is None:
-            return JSONResponse(status_code=401, content={"detail": "authentication_required"})
-        # 問題：ログインしているかどうかだけを見て、その事業者本人かどうかを確かめていない
+            write_audit(conn, None, "availability", f"pro:{pro_id}", "denied_unauthenticated", 0, ip)
+            return no_store({"detail": "authentication_required"}, 401)
+        # 画面に必要な「埋まっている時間帯」だけを返し、顧客の個人情報・識別番号・URL・件名は返さない
         rows = conn.execute(
-            "SELECT * FROM schedule_events WHERE pro_id = %s ORDER BY starts_at", (pro_id,)
+            "SELECT starts_at, ends_at FROM schedule_events WHERE pro_id = %s ORDER BY starts_at", (pro_id,)
         ).fetchall()
-    return {"pro_id": pro_id, "events": rows}
+        slots = [{"starts_at": r["starts_at"].isoformat(), "ends_at": r["ends_at"].isoformat(), "status": "busy"} for r in rows]
+        write_audit(conn, user["user_id"], "availability", f"pro:{pro_id}", "allowed", len(slots), ip)
+    return no_store({"pro_id": pro_id, "busy_slots": slots})
+
+
+@app.get("/api/pros/{pro_id}/schedule")
+def schedule(pro_id: int, request: Request, authorization: str | None = Header(default=None)):
+    """事業者本人だけが自分の予定の詳細を確かめられる。"""
+    ip = client_ip(request)
+    with db() as conn:
+        user = current_user(conn, authorization)
+        if user is None:
+            write_audit(conn, None, "schedule", f"pro:{pro_id}", "denied_unauthenticated", 0, ip)
+            return no_store({"detail": "authentication_required"}, 401)
+        owner = conn.execute("SELECT user_id FROM pros WHERE pro_id = %s", (pro_id,)).fetchone()
+        # 事業者本人でなければ、存在の有無にかかわらず同じ 403 を返す（列挙を防ぐ）
+        if owner is None or owner["user_id"] != user["user_id"]:
+            write_audit(conn, user["user_id"], "schedule", f"pro:{pro_id}", "denied_forbidden", 0, ip)
+            return no_store({"detail": "forbidden"}, 403)
+        rows = conn.execute(
+            "SELECT event_id, starts_at, ends_at, event_source, request_no, customer_member_no,"
+            " customer_address, customer_phone, meeting_url, external_title"
+            " FROM schedule_events WHERE pro_id = %s ORDER BY starts_at",
+            (pro_id,),
+        ).fetchall()
+        events = [{**r, "starts_at": r["starts_at"].isoformat(), "ends_at": r["ends_at"].isoformat()} for r in rows]
+        write_audit(conn, user["user_id"], "schedule", f"pro:{pro_id}", "allowed", len(events), ip)
+    return no_store({"pro_id": pro_id, "events": events})
