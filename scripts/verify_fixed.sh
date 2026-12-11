@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 多層修正済み構成（solution）を4観点で厳密に検査する。
 # 各層は独立に検証し、1層でも修正を戻すと落ちる。正常系が壊れていないことも確かめる。
-# 15分以内の再実行でも冪等に通過するよう、列挙検証とロック検証のアカウントを分離している。
+# 初回起動後および15分以内の複数回再実行（上限内）でも通過するよう、列挙検証とロック検証のアカウントを分離している（上限到達時は docker compose down -v で初期化する）。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -27,7 +27,7 @@ if [[ "$ready_ok" -ne 1 ]]; then
 fi
 
 start_audit_max="$(docker compose exec -T db psql -U postgres -d lab_schedule -t -A -c "SELECT coalesce(max(log_id),0) FROM access_audit_logs;")"
-start_alerts="$(docker compose exec -T db psql -U postgres -d lab_schedule -t -A -c "SELECT count(*) FROM security_alerts;")"
+start_alert_max="$(docker compose exec -T db psql -U postgres -d lab_schedule -t -A -c "SELECT coalesce(max(alert_id),0) FROM security_alerts;")"
 
 echo "=== [1] Layer 1 (auth): enumeration removed, repeated failures throttled, valid login still works ==="
 # まず別アカウントで正常ログインできることを確かめ、以降の検査に使うトークンを得る
@@ -233,9 +233,10 @@ docker compose exec -T db psql -U postgres -d lab_schedule -t -A \
   -c "SELECT coalesce(json_agg(t)::text, '[]') FROM (SELECT actor_user_id, endpoint_kind, target_ref, decision, returned_count FROM access_audit_logs WHERE log_id > ${start_audit_max} ORDER BY log_id) t;" \
   > "$TMP_DIR/new_audits.json"
 
-python3 - "$TMP_DIR/new_audits.json" <<'PY'
+python3 - "$TMP_DIR/new_audits.json" "$CUST_TOKEN" "$PRO_TOKEN" <<'PY'
 import json, pathlib, sys
 raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").strip() or "[]"
+tokens = [t for t in sys.argv[2:4] if t]
 rows = json.loads(raw)
 decisions = [(r["endpoint_kind"], r["decision"]) for r in rows]
 
@@ -249,22 +250,30 @@ missing = need - set(decisions)
 if missing:
     sys.exit(f"FAIL: audit log missing expected (endpoint, decision) pairs: {sorted(missing)}\nhave={decisions}")
 
-for secret in ("山田 太郎", "佐藤 花子", "090-0000-0001", "090-0000-0002", "東京都サンプル区", "渡辺様", "Bearer ", "demo-pass"):
+for secret in ("山田 太郎", "佐藤 花子", "090-0000-0001", "090-0000-0002", "東京都サンプル区", "渡辺様", "Bearer ", "demo-pass", *tokens):
     if secret in raw:
         sys.exit(f"FAIL: sensitive value '{secret}' leaked into access_audit_logs")
 print(f"PASS [4a]: {len(rows)} audit rows covered availability+schedule allow/deny with no PII or token leakage.")
 PY
 
-new_alerts="$(docker compose exec -T db psql -U postgres -d lab_schedule -t -A -c "SELECT count(*) FROM security_alerts;")"
-if [[ ! "$new_alerts" =~ ^[0-9]+$ ]] || (( new_alerts <= start_alerts )); then
-  echo "FAIL: expected new security_alerts rows from repeated login failures (start=${start_alerts}, now=${new_alerts})" >&2
-  exit 1
-fi
-alert_leak="$(docker compose exec -T db psql -U postgres -d lab_schedule -t -A -c "SELECT count(*) FROM security_alerts WHERE detail LIKE '%demo-pass%' OR detail LIKE '%@example%';")"
-if [[ "$alert_leak" != "0" ]]; then
-  echo "FAIL: security_alerts.detail leaked credentials or raw email" >&2
-  exit 1
-fi
-echo "PASS [4b]: brute-force and forbidden-burst alerts recorded in security_alerts without leaking credentials or raw email."
+docker compose exec -T db psql -U postgres -d lab_schedule -t -A \
+  -c "SELECT coalesce(json_agg(t)::text, '[]') FROM (SELECT alert_kind, detail FROM security_alerts WHERE alert_id > ${start_alert_max} ORDER BY alert_id) t;" \
+  > "$TMP_DIR/new_alerts.json"
+
+python3 - "$TMP_DIR/new_alerts.json" "$CUST_TOKEN" "$PRO_TOKEN" <<'PY'
+import json, pathlib, sys
+raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").strip() or "[]"
+tokens = [t for t in sys.argv[2:4] if t]
+rows = json.loads(raw)
+kinds = {r.get("alert_kind") for r in rows if isinstance(r, dict)}
+if not (kinds & {"login_bruteforce", "login_throttled"}):
+    sys.exit(f"FAIL: expected login_bruteforce or login_throttled alert in security_alerts, got {sorted(kinds)}")
+if "schedule_forbidden_burst" not in kinds:
+    sys.exit(f"FAIL: expected schedule_forbidden_burst alert in security_alerts, got {sorted(kinds)}")
+for secret in ("demo-pass", "@example", "090-0000-", "東京都サンプル区", "Bearer ", *tokens):
+    if secret in raw:
+        sys.exit(f"FAIL: sensitive value '{secret}' leaked into security_alerts.detail")
+print(f"PASS [4b]: {len(rows)} alerts ({sorted(kinds)}) recorded in security_alerts without leaking credentials, tokens, or raw email.")
+PY
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"
