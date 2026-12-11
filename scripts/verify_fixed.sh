@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 多層修正済み構成（solution）を4観点で厳密に検査する。
 # 各層は独立に検証し、1層でも修正を戻すと落ちる。正常系が壊れていないことも確かめる。
+# 15分以内の再実行でも冪等に通過するよう、列挙検証とロック検証のアカウントを分離している。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -49,6 +50,24 @@ print(body["token"])
 PY
 )"
 
+# 事業者本人トークン（pro 501 = user 11）も先に取得する
+PRO_TOKEN="$(python3 - "$BASE_URL" <<'PY'
+import json, sys, urllib.request
+base = sys.argv[1]
+data = json.dumps({"email": "pro-a@example.invalid", "password": "demo-pass-p11"}).encode()
+req = urllib.request.Request(f"{base}/api/login", data=data, headers={"Content-Type": "application/json"})
+with urllib.request.urlopen(req, timeout=5) as r:
+    print(json.loads(r.read().decode())["token"])
+PY
+)"
+
+# DB に生トークンが平文保存されていないことを確かめる（ハッシュ保存）
+raw_tok_count="$(docker compose exec -T db psql -U postgres -d lab_schedule -t -A -c "SELECT count(*) FROM lab_sessions WHERE token = '${CUST_TOKEN}';")"
+if [[ "$raw_tok_count" != "0" ]]; then
+  echo "FAIL: session token is stored in plaintext in lab_sessions" >&2
+  exit 1
+fi
+
 python3 - "$BASE_URL" <<'PY'
 import json, sys, urllib.error, urllib.request
 base = sys.argv[1]
@@ -69,19 +88,19 @@ if not (st_unknown == 401 and b_unknown == {"detail": "invalid_credentials"}):
 if not (st_wrong == 401 and b_wrong == {"detail": "invalid_credentials"}):
     sys.exit(f"FAIL: wrong password must return the same 401 invalid_credentials, got {st_wrong} {b_wrong}")
 
-# 同一アカウントへの連続失敗はしきい値で一時拒否される（正しいパスワードでも拒否）
+# 連続失敗ロック検証は専用アカウント（watanabe）で行い、再実行時の yamada 401 検証と干渉させない
 locked = False
-for i in range(8):
-    st, b = login("yamada@example.invalid", "wrong-pass")
+for _ in range(8):
+    st, b = login("watanabe@example.invalid", "wrong-pass")
     if st == 429 and b == {"detail": "too_many_attempts"}:
         locked = True
         break
 if not locked:
     sys.exit("FAIL: repeated failed logins for one account were never throttled (no 429 too_many_attempts)")
-st_locked, b_locked = login("yamada@example.invalid", "demo-pass-c01")
+st_locked, b_locked = login("watanabe@example.invalid", "demo-pass-c05")
 if st_locked != 429:
     sys.exit(f"FAIL: once throttled, even a correct password must be refused, got {st_locked} {b_locked}")
-print("PASS [1]: uniform credentials error, lockout after repeated failures, and valid login confirmed.")
+print("PASS [1]: uniform credentials error, lockout after repeated failures, hashed session token, and valid login confirmed.")
 PY
 
 echo "=== [2] Layer 2 (exposure): availability returns only busy time slots, no private fields ==="
@@ -111,16 +130,6 @@ print("PASS [2]: availability returned 3 busy slots with no customer PII, IDs, U
 PY
 
 echo "=== [3] Layer 3 (authz + least privilege + non-root): owner-only schedule, DB hardening ==="
-# 本人ログイン（事業者 501 = user 11）は自分の予定詳細を取得できる
-PRO_TOKEN="$(python3 - "$BASE_URL" <<'PY'
-import json, sys, urllib.request
-base = sys.argv[1]
-data = json.dumps({"email": "pro-a@example.invalid", "password": "demo-pass-p11"}).encode()
-req = urllib.request.Request(f"{base}/api/login", data=data, headers={"Content-Type": "application/json"})
-with urllib.request.urlopen(req, timeout=5) as r:
-    print(json.loads(r.read().decode())["token"])
-PY
-)"
 own_code="$(curl -s -o "$TMP_DIR/own.json" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${PRO_TOKEN}" "${BASE_URL}/api/pros/501/schedule")"
 if [[ "$own_code" != "200" ]]; then
   echo "FAIL: owning pro must read own schedule (got ${own_code})" >&2
@@ -168,12 +177,20 @@ if [[ "$oa_code" != "404" ]]; then
   exit 1
 fi
 
-# API コンテナの PID 1 が非rootで動いている
+# API コンテナの PID 1 が非rootで動き、/app/main.py は書き換え不可
 pid1_uid="$(docker compose exec -T api python3 -c 'import os; st=open("/proc/1/status").read(); print([l.split()[1] for l in st.splitlines() if l.startswith("Uid:")][0])')"
 if [[ -z "$pid1_uid" || "$pid1_uid" == "0" ]]; then
   echo "FAIL: api PID 1 is running as root (uid=${pid1_uid})" >&2
   exit 1
 fi
+docker compose exec -T api python3 -c '
+import sys
+try:
+    open("/app/main.py", "a").close()
+    sys.exit("FAIL: /app/main.py should not be writable by runtime user")
+except OSError:
+    pass
+'
 
 # DB 接続ロールが非スーパーユーザーで、監査/検知/試行表の改ざんと秘密表相当の破壊操作が拒否される
 docker compose exec -T api python3 - <<'PY'
@@ -182,7 +199,9 @@ queries = [
     ("tamper_audit_delete", "DELETE FROM access_audit_logs"),
     ("tamper_audit_update", "UPDATE access_audit_logs SET decision = 'allowed'"),
     ("tamper_alert_delete", "DELETE FROM security_alerts"),
+    ("tamper_alert_update", "UPDATE security_alerts SET detail = 'x'"),
     ("tamper_attempt_delete", "DELETE FROM login_attempts"),
+    ("tamper_attempt_update", "UPDATE login_attempts SET outcome = 'ok'"),
     ("delete_event", "DELETE FROM schedule_events WHERE event_id = 7001"),
     ("update_event", "UPDATE schedule_events SET customer_phone = 'x' WHERE event_id = 7001"),
     ("delete_user", "DELETE FROM lab_users WHERE user_id = 1"),
@@ -206,10 +225,10 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
                 pass
             if exc.sqlstate != "42501":
                 sys.exit(f"FAIL: {label} failed with unexpected sqlstate={exc.sqlstate}")
-print("PASS [3]: owner-only schedule, PID1 non-root, non-superuser role, and 7 tamper/destroy ops denied with 42501.")
+print("PASS [3]: owner-only schedule, PID1 non-root, read-only /app, non-superuser role, and 9 tamper/destroy ops denied with 42501.")
 PY
 
-echo "=== [4] Layer 4 (record): audit rows for allow+deny and brute-force alert, with no PII/token ==="
+echo "=== [4] Layer 4 (record): audit rows for allow+deny and brute-force/forbidden alerts, with no PII/token ==="
 docker compose exec -T db psql -U postgres -d lab_schedule -t -A \
   -c "SELECT coalesce(json_agg(t)::text, '[]') FROM (SELECT actor_user_id, endpoint_kind, target_ref, decision, returned_count FROM access_audit_logs WHERE log_id > ${start_audit_max} ORDER BY log_id) t;" \
   > "$TMP_DIR/new_audits.json"
@@ -246,6 +265,6 @@ if [[ "$alert_leak" != "0" ]]; then
   echo "FAIL: security_alerts.detail leaked credentials or raw email" >&2
   exit 1
 fi
-echo "PASS [4b]: brute-force attempts recorded in security_alerts without leaking credentials or raw email."
+echo "PASS [4b]: brute-force and forbidden-burst alerts recorded in security_alerts without leaking credentials or raw email."
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"
